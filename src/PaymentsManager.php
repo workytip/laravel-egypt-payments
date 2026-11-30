@@ -90,6 +90,7 @@ final class PaymentsManager extends Manager
 
         return new FakeGateway(
             secret: (string) ($config['secret'] ?? $this->config->get('app.key')),
+            cache: $this->container->make('cache')->store($config['cache_store'] ?? null),
             checkoutUrl: (string) ($config['checkout_url'] ?? 'http://localhost/fake-checkout'),
         );
     }

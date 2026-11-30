@@ -10,6 +10,7 @@ use Workytip\EgyptPayments\Exceptions\GatewayException;
 use Workytip\EgyptPayments\Exceptions\InvalidConfigurationException;
 use Workytip\EgyptPayments\Exceptions\InvalidSignatureException;
 use Workytip\EgyptPayments\Facades\EgyptPayments;
+use Workytip\EgyptPayments\PaymentsManager;
 
 it('runs a whole payment on the fake gateway without any network', function () {
     Http::preventStrayRequests();
@@ -59,4 +60,22 @@ it('lists the gateways that are configured, and uses the default one', function 
 
     expect(EgyptPayments::available())->toBe(['kashier', 'fake'])
         ->and(EgyptPayments::gateway()->name())->toBe('kashier');
+});
+
+it('remembers fake payments across requests, in the cache', function () {
+    EgyptPayments::gateway('fake')->createCheckout(new CheckoutRequest('payment-10', new Money(500), new Customer('Mona')));
+
+    // A new manager is what the next HTTP request (a new PHP process) gets
+    app()->forgetInstance(PaymentsManager::class);
+    $fake = app(PaymentsManager::class)->gateway('fake');
+
+    expect($fake->parseWebhook($fake->webhook('payment-10'))->reference)->toBe('payment-10')
+        ->and($fake->status('payment-10')->status)->toBe(PaymentStatus::Succeeded);
+});
+
+it('puts the reference in the checkout URL where {reference} is', function () {
+    config(['egypt-payments.gateways.fake.checkout_url' => 'https://app.test/fake-checkout/{reference}']);
+
+    expect(EgyptPayments::gateway('fake')->createCheckout(new CheckoutRequest('payment 11', new Money(500), new Customer('Mona')))->url)
+        ->toBe('https://app.test/fake-checkout/payment%2011');
 });

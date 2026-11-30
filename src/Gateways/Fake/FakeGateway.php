@@ -3,6 +3,7 @@
 namespace Workytip\EgyptPayments\Gateways\Fake;
 
 use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Cache\Repository as Cache;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Workytip\EgyptPayments\Contracts\Gateway;
@@ -28,18 +29,26 @@ use Workytip\EgyptPayments\Exceptions\InvalidSignatureException;
  *   $this->call('POST', '/webhooks/fake', [], [], [], $webhook->server->all(), $webhook->getContent());
  *
  * Webhooks are signed (HMAC-SHA256 of the body) and verified like real ones, so a test also
- * proves your route rejects an unsigned request. Payments live in memory for the life of
- * the gateway object.
+ * proves your route rejects an unsigned request.
+ *
+ * Payments are kept in Laravel's cache, not in this object: in local development each HTTP
+ * request is a new PHP process, so "open checkout" and "the customer paid" happen in two
+ * different processes and must share the state. In tests the cache is the array store, so
+ * nothing leaks between tests.
+ *
+ * The checkout URL is `checkout_url` with the reference added as a query parameter, or put
+ * where `{reference}` appears (e.g. "https://app.test/fake-checkout/{reference}").
  */
 final class FakeGateway implements Gateway
 {
     public const SIGNATURE_HEADER = 'X-Fake-Signature';
 
-    /** @var array<string, array{money: Money, status: PaymentStatus, refunded: int}> reference => payment */
-    private array $payments = [];
+    /** How long a fake payment is remembered. */
+    private const TTL_SECONDS = 86400;
 
     public function __construct(
         private readonly string $secret,
+        private readonly Cache $cache,
         private readonly string $checkoutUrl = 'http://localhost/fake-checkout',
     ) {}
 
@@ -50,10 +59,14 @@ final class FakeGateway implements Gateway
 
     public function createCheckout(CheckoutRequest $request): Checkout
     {
-        $this->payments[$request->reference] = ['money' => $request->money, 'status' => PaymentStatus::Pending, 'refunded' => 0];
+        $this->save($request->reference, ['money' => $request->money, 'status' => PaymentStatus::Pending, 'refunded' => 0]);
+
+        $url = str_contains($this->checkoutUrl, '{reference}')
+            ? str_replace('{reference}', rawurlencode($request->reference), $this->checkoutUrl)
+            : $this->checkoutUrl.'?'.http_build_query(['reference' => $request->reference, 'amount' => $request->money->toMajor()]);
 
         return new Checkout(
-            url: $this->checkoutUrl.'?'.http_build_query(['reference' => $request->reference, 'amount' => $request->money->toMajor()]),
+            url: $url,
             gatewayReference: 'fake_'.Str::random(16),
             expiresAt: CarbonImmutable::now()->addMinutes($request->expiresInMinutes),
         );
@@ -65,8 +78,8 @@ final class FakeGateway implements Gateway
      */
     public function webhook(string $reference, PaymentStatus $status = PaymentStatus::Succeeded, ?string $failureReason = null): Request
     {
-        $payment = $this->payments[$reference] ?? throw new GatewayException('fake', "No checkout with reference {$reference}.", 404);
-        $this->payments[$reference]['status'] = $status;
+        $payment = $this->find($reference);
+        $this->save($reference, [...$payment, 'status' => $status]);
 
         $body = json_encode([
             'id' => 'evt_'.Str::random(16),
@@ -109,7 +122,7 @@ final class FakeGateway implements Gateway
 
     public function status(string $reference): PaymentInfo
     {
-        $payment = $this->payments[$reference] ?? throw new GatewayException('fake', "No checkout with reference {$reference}.", 404);
+        $payment = $this->find($reference);
 
         return new PaymentInfo(
             status: $payment['status'],
@@ -121,11 +134,14 @@ final class FakeGateway implements Gateway
         );
     }
 
+    /**
+     * The transaction id of a fake payment is "txn_" + md5(reference), so the reference is
+     * found again from it (refunds only receive ids, like with real gateways).
+     */
     public function refund(RefundRequest $request): Refund
     {
-        $reference = collect($this->payments)->keys()->first(fn ($ref) => 'txn_'.md5($ref) === $request->transactionId)
-            ?? throw new GatewayException('fake', 'Unknown transaction.', 404);
-        $payment = $this->payments[$reference];
+        $reference = $this->referenceOf((string) $request->transactionId);
+        $payment = $this->find($reference);
         if ($payment['status'] !== PaymentStatus::Succeeded && $payment['status'] !== PaymentStatus::Refunded) {
             throw new GatewayException('fake', 'Only a succeeded payment can be refunded.', 422);
         }
@@ -133,10 +149,39 @@ final class FakeGateway implements Gateway
             throw new GatewayException('fake', 'The refund is larger than what is left to refund.', 422);
         }
 
-        $this->payments[$reference]['refunded'] += $request->money->amount;
-        $this->payments[$reference]['status'] = PaymentStatus::Refunded;
+        $this->save($reference, [...$payment, 'refunded' => $payment['refunded'] + $request->money->amount, 'status' => PaymentStatus::Refunded]);
 
         return new Refund(id: 'rf_'.Str::random(12));
+    }
+
+    /**
+     * @return array{money: Money, status: PaymentStatus, refunded: int}
+     */
+    private function find(string $reference): array
+    {
+        return $this->cache->get(self::key($reference)) ?? throw new GatewayException('fake', "No checkout with reference {$reference}.", 404);
+    }
+
+    /**
+     * @param  array{money: Money, status: PaymentStatus, refunded: int}  $payment
+     */
+    private function save(string $reference, array $payment): void
+    {
+        $this->cache->put(self::key($reference), $payment, self::TTL_SECONDS);
+        // Index from transaction id to reference, for refunds
+        $this->cache->put(self::key('txn_'.md5($reference)), $reference, self::TTL_SECONDS);
+    }
+
+    private function referenceOf(string $transactionId): string
+    {
+        $reference = $this->cache->get(self::key($transactionId));
+
+        return is_string($reference) ? $reference : throw new GatewayException('fake', 'Unknown transaction.', 404);
+    }
+
+    private static function key(string $id): string
+    {
+        return 'egypt-payments:fake:'.$id;
     }
 
     private static function sign(string $body, string $secret): string
