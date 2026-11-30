@@ -13,10 +13,11 @@ use Illuminate\Support\Arr;
  * the callback's `obj`, in this exact order, with nothing between them. Booleans are
  * written "true" / "false", and nested fields are read with dots (order.id = obj.order.id).
  *
- * Status of this list: it is the list Paymob published in its "HMAC calculation" page (used
- * by Ticketat since 2026-11-29). That page was unreachable when this package was written,
- * so the list must be confirmed against a real sandbox callback before a release (see the
- * fixture test). The order matters: a single field out of place makes every signature fail.
+ * Status of this list: it is the list Paymob published in its "HMAC calculation" page, and
+ * tests/Unit/PaymobSignatureTest.php pins the string the page shows for its own sample
+ * transaction. The page was unreachable when this package was written, so it is also to be
+ * confirmed against a real sandbox callback before a release. The order matters: a single
+ * field out of place makes every signature fail.
  */
 final class PaymobSignature
 {

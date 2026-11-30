@@ -123,3 +123,24 @@ it('reports what Paymob answered when it refuses', function () {
     expect(fn () => EgyptPayments::gateway('paymob')->createCheckout(new CheckoutRequest('p-1', new Money(100), new Customer('A'))))
         ->toThrow(GatewayException::class, 'paymob: Integration ID/Name does not exist in our system');
 });
+
+it('says the reference is not signed: changing it keeps the hmac valid, so match by gatewayReference', function () {
+    $obj = paymobTransaction();
+    $hmac = PaymobSignature::sign($obj, 'hmac-secret');
+    $tampered = array_replace_recursive($obj, ['order' => ['merchant_order_id' => 'someone-elses-order']]);
+
+    $event = EgyptPayments::gateway('paymob')->parseWebhook(paymobCallback($tampered, $hmac));
+
+    expect($event->reference)->toBe('someone-elses-order')
+        ->and($event->isSigned('reference'))->toBeFalse()
+        ->and($event->isSigned('gatewayReference'))->toBeTrue()
+        ->and($event->gatewayReference)->toBe('217503754');
+});
+
+it('refuses a changed Paymob order id (gatewayReference is signed)', function () {
+    $obj = paymobTransaction();
+    $hmac = PaymobSignature::sign($obj, 'hmac-secret');
+
+    expect(fn () => EgyptPayments::gateway('paymob')->parseWebhook(paymobCallback(array_replace_recursive($obj, ['order' => ['id' => 1]]), $hmac)))
+        ->toThrow(InvalidSignatureException::class);
+});

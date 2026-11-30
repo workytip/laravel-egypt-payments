@@ -88,8 +88,14 @@ final class PaymentsManager extends Manager
             throw new InvalidArgumentException('The fake payment gateway is disabled (EGYPT_PAYMENTS_FAKE_ENABLED).');
         }
 
+        // An empty secret would let anyone sign a fake webhook
+        $secret = (string) (($config['secret'] ?? null) ?: $this->config->get('app.key'));
+        if ($secret === '') {
+            throw InvalidConfigurationException::missing('fake', 'secret', 'EGYPT_PAYMENTS_FAKE_SECRET (or APP_KEY)');
+        }
+
         return new FakeGateway(
-            secret: (string) ($config['secret'] ?? $this->config->get('app.key')),
+            secret: $secret,
             cache: $this->container->make('cache')->store($config['cache_store'] ?? null),
             checkoutUrl: (string) ($config['checkout_url'] ?? 'http://localhost/fake-checkout'),
         );

@@ -93,8 +93,13 @@ Route::post('/webhooks/payments/{gateway}', function (Request $request, string $
         return response()->noContent();
     }
 
-    if ($event->status === PaymentStatus::Succeeded) {
-        Payment::where('reference', $event->reference)->first()?->markPaid($event->transactionId);
+    // Find the payment by a signed value (see Security), and check the amount
+    $payment = $event->isSigned('reference')
+        ? Payment::where('reference', $event->reference)->first()
+        : Payment::where('gateway_reference', $event->gatewayReference)->first();
+
+    if ($event->status === PaymentStatus::Succeeded && $payment && $event->money?->equals($payment->money())) {
+        $payment->markPaid($event->transactionId);
     }
 
     return response()->noContent();
@@ -152,6 +157,27 @@ The fake gateway is refused when `APP_ENV=production` (unless `EGYPT_PAYMENTS_FA
 ```php
 EgyptPayments::extend('fawry', fn ($app) => new MyFawryGateway(...));   // implements Contracts\Gateway
 ```
+
+## Security
+
+What the package does, and what your application must still do.
+
+**The package:**
+- Verifies every webhook signature exactly as the gateway computes it, in constant time (`hash_equals`), and throws `InvalidSignatureException` otherwise.
+- Kashier says itself which fields it signed (`signatureKeys`): a notification that leaves out any field the package relies on (order, transaction, status, amount, currency) is refused, so a real notification cannot be re-pointed at another order.
+- Lists in `WebhookEvent::$unsigned` the fields a gateway does not sign, so you never act on them by mistake.
+- Never follows HTTP redirects with your keys, treats any non-2xx answer as an error, and has connect and request timeouts.
+- Keeps the fake gateway off outside `local` and `testing`, and refuses to run it without a signing secret.
+
+**Your application must:**
+1. **Find the payment by a signed value.** Paymob signs its own order id (`$event->gatewayReference`, equal to `Checkout::$gatewayReference`), not your reference: store the checkout's `gatewayReference` and match Paymob webhooks by it. Use `$event->isSigned('reference')` to decide.
+2. **Check the amount and currency** (`$event->money`) against what you asked for before marking a payment paid.
+3. **Process each notification once:** store `$event->id` with a unique index (gateways retry, and a signed notification can be replayed).
+4. **Never treat the return URL as proof of payment**, only the webhook or `status()`.
+5. **Let your own state decide:** a payment that already succeeded cannot succeed again (Kashier does not sign the event type, so `$status` is partly unsigned).
+6. **Keep the keys in `.env`**, never in code or logs. `Checkout::$raw` contains the session's client secret: do not log it.
+
+Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
 ## Verification
 

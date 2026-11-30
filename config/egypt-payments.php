@@ -49,7 +49,9 @@ return [
         | cache_store (null = the default store).
         */
         'fake' => [
-            'enabled' => (bool) env('EGYPT_PAYMENTS_FAKE_ENABLED', env('APP_ENV') !== 'production'),
+            // On only where it is safe by default: local development and tests. Staging,
+            // production, or a missing APP_ENV need EGYPT_PAYMENTS_FAKE_ENABLED=true explicitly
+            'enabled' => (bool) env('EGYPT_PAYMENTS_FAKE_ENABLED', in_array(env('APP_ENV'), ['local', 'testing'], true)),
             'secret' => env('EGYPT_PAYMENTS_FAKE_SECRET'),
             'checkout_url' => env('EGYPT_PAYMENTS_FAKE_CHECKOUT_URL', 'http://localhost/fake-checkout'),
             'cache_store' => env('EGYPT_PAYMENTS_FAKE_CACHE_STORE'),

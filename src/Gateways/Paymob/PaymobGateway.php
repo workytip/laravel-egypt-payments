@@ -149,6 +149,9 @@ final class PaymobGateway implements Gateway
             occurredAt: isset($obj['created_at']) ? CarbonImmutable::parse((string) $obj['created_at']) : CarbonImmutable::now(),
             failureReason: self::mapStatus($obj) === PaymentStatus::Failed ? (string) Arr::get($obj, 'data.message', 'declined') : null,
             raw: $body,
+            // The HMAC covers order.id (gatewayReference), not order.merchant_order_id (your
+            // reference) nor data.message: match payments by gatewayReference
+            unsigned: ['reference', 'failureReason'],
         );
     }
 
@@ -224,7 +227,8 @@ final class PaymobGateway implements Gateway
 
     private function http(): PendingRequest
     {
-        return Http::baseUrl($this->baseUrl)->acceptJson()->asJson()->timeout($this->timeout);
+        // Never follow a redirect: it could carry the secret key to another server
+        return Http::baseUrl($this->baseUrl)->acceptJson()->asJson()->withoutRedirecting()->connectTimeout(10)->timeout($this->timeout);
     }
 
     /**
@@ -240,7 +244,7 @@ final class PaymobGateway implements Gateway
         }
 
         $json = $response->json();
-        if ($response->failed()) {
+        if (! $response->successful()) {
             $message = is_array($json) ? (string) ($json['detail'] ?? $json['message'] ?? 'request refused') : 'request refused';
             throw new GatewayException('paymob', is_string($message) ? $message : json_encode($message), $response->status(), is_array($json) ? $json : null);
         }
