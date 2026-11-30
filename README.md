@@ -127,6 +127,7 @@ EgyptPayments::gateway('paymob')->refund(new RefundRequest(
     transactionId: $event->transactionId,         // Paymob needs this one
     money: new Money(5000),
     reason: 'Cancelled by the customer',
+    idempotencyKey: "refund-{$refund->id}",       // used by gateways that support it
 ));
 ```
 
@@ -144,7 +145,7 @@ $this->call('POST', '/webhooks/payments/fake', server: $webhook->server->all(), 
     ->assertNoContent();
 ```
 
-The fake gateway is refused when `APP_ENV=production` (unless `EGYPT_PAYMENTS_FAKE_ENABLED=true`).
+The fake gateway is refused when `APP_ENV=production` (unless `EGYPT_PAYMENTS_FAKE_ENABLED=true`). It keeps its payments in the cache, so it also works across requests in local development: point `EGYPT_PAYMENTS_FAKE_CHECKOUT_URL` at a page of your app (`{reference}` is replaced by the reference) whose "Pay" button calls `$fake->webhook($reference)` and hands the request to your webhook code.
 
 ### Your own gateway
 

@@ -44,11 +44,15 @@ return [
 
         /*
         | Development and tests only. Never enable in production.
+        | checkout_url: your fake "payment page"; "{reference}" is replaced by the reference
+        | (otherwise it is added as ?reference=). Payments are kept in the cache store
+        | cache_store (null = the default store).
         */
         'fake' => [
             'enabled' => (bool) env('EGYPT_PAYMENTS_FAKE_ENABLED', env('APP_ENV') !== 'production'),
             'secret' => env('EGYPT_PAYMENTS_FAKE_SECRET'),
             'checkout_url' => env('EGYPT_PAYMENTS_FAKE_CHECKOUT_URL', 'http://localhost/fake-checkout'),
+            'cache_store' => env('EGYPT_PAYMENTS_FAKE_CACHE_STORE'),
         ],
     ],
 
