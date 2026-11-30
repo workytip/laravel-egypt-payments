@@ -155,19 +155,40 @@ final class FakeGateway implements Gateway
     }
 
     /**
+     * The payment, rebuilt from the plain values kept in the cache.
+     *
      * @return array{money: Money, status: PaymentStatus, refunded: int}
      */
     private function find(string $reference): array
     {
-        return $this->cache->get(self::key($reference)) ?? throw new GatewayException('fake', "No checkout with reference {$reference}.", 404);
+        $stored = $this->cache->get(self::key($reference));
+        if (! is_array($stored)) {
+            throw new GatewayException('fake', "No checkout with reference {$reference}.", 404);
+        }
+
+        return [
+            'money' => new Money((int) $stored['amount'], (string) $stored['currency']),
+            'status' => PaymentStatus::from((string) $stored['status']),
+            'refunded' => (int) $stored['refunded'],
+        ];
     }
 
     /**
+     * Only plain values go into the cache, never objects: Laravel 13 refuses to rebuild
+     * objects read back from a cache store (cache.serializable_classes is false by default,
+     * a protection against unserialize attacks), so a Money stored as an object would come
+     * back broken from the file or database store.
+     *
      * @param  array{money: Money, status: PaymentStatus, refunded: int}  $payment
      */
     private function save(string $reference, array $payment): void
     {
-        $this->cache->put(self::key($reference), $payment, self::TTL_SECONDS);
+        $this->cache->put(self::key($reference), [
+            'amount' => $payment['money']->amount,
+            'currency' => $payment['money']->currency,
+            'status' => $payment['status']->value,
+            'refunded' => $payment['refunded'],
+        ], self::TTL_SECONDS);
         // Index from transaction id to reference, for refunds
         $this->cache->put(self::key('txn_'.md5($reference)), $reference, self::TTL_SECONDS);
     }

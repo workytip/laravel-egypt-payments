@@ -79,3 +79,25 @@ it('puts the reference in the checkout URL where {reference} is', function () {
     expect(EgyptPayments::gateway('fake')->createCheckout(new CheckoutRequest('payment 11', new Money(500), new Customer('Mona')))->url)
         ->toBe('https://app.test/fake-checkout/payment%2011');
 });
+
+it('stores plain values in the cache, which Laravel refuses to unserialize objects from', function () {
+    // A real store that serializes (unlike "array"), with Laravel 13's safe default:
+    // objects coming back from the cache are not rebuilt
+    config([
+        'cache.default' => 'file',
+        'cache.stores.file' => ['driver' => 'file', 'path' => sys_get_temp_dir().'/egypt-payments-test-'.getmypid()],
+        'cache.serializable_classes' => false,
+    ]);
+    EgyptPayments::gateway('fake')->createCheckout(new CheckoutRequest('payment-12', new Money(1500), new Customer('Mona')));
+
+    app()->forgetInstance(PaymentsManager::class);
+    app('cache')->forgetDriver('file');
+    $fake = app(PaymentsManager::class)->gateway('fake');
+
+    $event = $fake->parseWebhook($fake->webhook('payment-12'));
+    $fake->refund(new RefundRequest(null, $event->transactionId, new Money(500)));
+
+    expect($event->money)->toEqual(new Money(1500))
+        ->and($fake->status('payment-12'))->status->toBe(PaymentStatus::Refunded)
+        ->and($fake->status('payment-12')->refunded)->toEqual(new Money(500));
+});
