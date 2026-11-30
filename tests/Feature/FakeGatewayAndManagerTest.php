@@ -101,3 +101,37 @@ it('stores plain values in the cache, which Laravel refuses to unserialize objec
         ->and($fake->status('payment-12'))->status->toBe(PaymentStatus::Refunded)
         ->and($fake->status('payment-12')->refunded)->toEqual(new Money(500));
 });
+
+it('keeps the fake gateway off outside local and testing unless enabled explicitly', function (?string $env, bool $enabled) {
+    // env() reads $_SERVER and $_ENV before getenv(): set (or remove) all three, then restore
+    $set = function (?string $value): void {
+        foreach (['_SERVER', '_ENV'] as $global) {
+            if ($value === null) {
+                unset($GLOBALS[$global]['APP_ENV']);
+            } else {
+                $GLOBALS[$global]['APP_ENV'] = $value;
+            }
+        }
+        putenv($value === null ? 'APP_ENV' : "APP_ENV={$value}");
+    };
+    $set($env);
+    try {
+        $config = require __DIR__.'/../../config/egypt-payments.php';
+    } finally {
+        $set('testing');
+    }
+
+    expect($config['gateways']['fake']['enabled'])->toBe($enabled);
+})->with([
+    'local' => ['local', true],
+    'testing' => ['testing', true],
+    'staging' => ['staging', false],
+    'production' => ['production', false],
+    'not set' => [null, false],
+]);
+
+it('refuses a fake gateway without a signing secret', function () {
+    config(['app.key' => '', 'egypt-payments.gateways.fake.secret' => null]);
+
+    expect(fn () => EgyptPayments::gateway('fake'))->toThrow(InvalidConfigurationException::class);
+});
