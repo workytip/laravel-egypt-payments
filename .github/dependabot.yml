@@ -1,0 +1,12 @@
+# Weekly pull requests when a dependency (Composer) or a GitHub Action has an update,
+# including security fixes
+version: 2
+updates:
+  - package-ecosystem: composer
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
