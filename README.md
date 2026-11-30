@@ -1,0 +1,175 @@
+# Laravel Egypt Payments
+
+Accept payments in Egypt from Laravel: **Paymob** and **Kashier** hosted checkout, verified webhooks, refunds and status checks, behind one interface.
+
+```php
+$checkout = EgyptPayments::gateway('kashier')->createCheckout(new CheckoutRequest(
+    reference: 'order-1042',
+    money: new Money(15050),                 // EGP 150.50, in piastres
+    customer: new Customer('Ahmed', 'Ali', 'ahmed@example.com', '01000000000'),
+    returnUrl: route('payments.done'),
+    webhookUrl: route('webhooks.payments', 'kashier'),
+));
+
+return redirect($checkout->url);
+```
+
+> **Status: pre-release.** Every gateway is covered by tests built from the official documentation. A version is tagged only after each gateway has also run against its real sandbox; until then, do not use it in production. See [Verification](#verification).
+
+## Why this package
+
+- **Signatures checked exactly as the gateways compute them.** Kashier's webhook signature depends on strict RFC 3986 encoding: the wrong PHP function passes on most payments and fails on card payments (masked card numbers contain `*`). Tests pin the official examples and those edge cases.
+- **One interface, one shape of data.** `createCheckout`, `parseWebhook`, `status`, `refund`, the same for every gateway; amounts are integers in minor units (`Money`), never floats.
+- **Webhooks you can make idempotent.** Gateways send the same notification more than once; each `WebhookEvent` has a stable `id` to store with a unique index.
+- **A fake gateway for your tests**, signed like the real ones, with no network.
+- Laravel 12 and 13, PHP 8.2+. No gateway SDKs: only Laravel's HTTP client.
+
+## Install
+
+```bash
+composer require workytip/laravel-egypt-payments
+php artisan vendor:publish --tag=egypt-payments-config   # optional
+```
+
+`.env`:
+
+```dotenv
+EGYPT_PAYMENTS_GATEWAY=kashier
+
+# Paymob: Settings → API Keys, Account Info, Payment Integrations
+PAYMOB_SECRET_KEY=
+PAYMOB_PUBLIC_KEY=
+PAYMOB_HMAC_SECRET=
+PAYMOB_API_KEY=                 # only for status()
+PAYMOB_INTEGRATION_IDS=1234,5678
+
+# Kashier: merchant id, secret key, Payment API key (also signs webhooks)
+KASHIER_MERCHANT_ID=
+KASHIER_SECRET_KEY=
+KASHIER_API_KEY=
+KASHIER_MODE=test               # test | live, with the keys of that mode
+```
+
+## Use
+
+### 1. Open a checkout
+
+```php
+use Workytip\EgyptPayments\Data\{CheckoutRequest, Customer, Item, Money};
+use Workytip\EgyptPayments\Facades\EgyptPayments;
+
+$checkout = EgyptPayments::gateway('paymob')->createCheckout(new CheckoutRequest(
+    reference: "payment-{$payment->id}",        // yours, unique per checkout
+    money: new Money(30000, 'EGP'),
+    customer: Customer::fromFullName($user->name, $user->email, $user->phone),
+    items: [new Item('Guest ticket', 15000, quantity: 2)],   // must add up to the amount
+    returnUrl: route('payments.done'),
+    webhookUrl: route('webhooks.payments', 'paymob'),
+    expiresInMinutes: 30,
+));
+
+$payment->update(['gateway_reference' => $checkout->gatewayReference]);
+
+return redirect($checkout->url);
+```
+
+### 2. Receive the webhook
+
+The return URL is not proof of payment: anyone can open it. The webhook is. Put the route in `routes/api.php` (gateways cannot send a CSRF token).
+
+```php
+use Workytip\EgyptPayments\Enums\PaymentStatus;
+use Workytip\EgyptPayments\Exceptions\InvalidSignatureException;
+
+Route::post('/webhooks/payments/{gateway}', function (Request $request, string $gateway) {
+    try {
+        $event = EgyptPayments::gateway($gateway)->parseWebhook($request);
+    } catch (InvalidSignatureException) {
+        abort(400);
+    }
+
+    // Gateways retry: a unique index on webhook_events.id makes the second copy a no-op
+    if (! WebhookEvent::firstOrCreate(['id' => $event->id], ['payload' => $event->raw])->wasRecentlyCreated) {
+        return response()->noContent();
+    }
+
+    if ($event->status === PaymentStatus::Succeeded) {
+        Payment::where('reference', $event->reference)->first()?->markPaid($event->transactionId);
+    }
+
+    return response()->noContent();
+});
+```
+
+| `PaymentStatus` | Meaning |
+|---|---|
+| `Succeeded` | The money was taken |
+| `Pending` | Not finished (wallet or kiosk payment, or authorized but not captured) |
+| `Failed` | Declined or expired; the customer can try again |
+| `Refunded` / `Voided` | Money given back / cancelled before settlement |
+| `Ignored` | Not a payment result (e.g. Paymob's saved-card callback) |
+
+### 3. Ask the gateway directly
+
+To double-check a webhook, or to catch up on one that never arrived:
+
+```php
+$info = EgyptPayments::gateway('kashier')->status("payment-{$payment->id}");
+$info->status;      // PaymentStatus
+$info->refunded;    // ?Money
+```
+
+### 4. Refund
+
+```php
+EgyptPayments::gateway('paymob')->refund(new RefundRequest(
+    gatewayReference: $event->gatewayReference,   // Kashier needs this one
+    transactionId: $event->transactionId,         // Paymob needs this one
+    money: new Money(5000),
+    reason: 'Cancelled by the customer',
+));
+```
+
+Paymob has no idempotency key for refunds: calling twice refunds twice. Record the refund before calling, and check `status()` instead of retrying after a timeout.
+
+### Testing your application
+
+```php
+config(['egypt-payments.default' => 'fake']);
+
+$fake = EgyptPayments::gateway('fake');
+// ... your code opens a checkout for "payment-1" ...
+$webhook = $fake->webhook('payment-1');                     // a signed "succeeded" webhook
+$this->call('POST', '/webhooks/payments/fake', server: $webhook->server->all(), content: $webhook->getContent())
+    ->assertNoContent();
+```
+
+The fake gateway is refused when `APP_ENV=production` (unless `EGYPT_PAYMENTS_FAKE_ENABLED=true`).
+
+### Your own gateway
+
+```php
+EgyptPayments::extend('fawry', fn ($app) => new MyFawryGateway(...));   // implements Contracts\Gateway
+```
+
+## Verification
+
+| | Paymob | Kashier |
+|---|---|---|
+| Sources | [Intention API docs](https://developers.paymob.com/paymob-docs/developers/intention-apis/create-intention), [official Postman collections](https://github.com/PaymobAccept/API-Postman-Collections) | [developers.kashier.io](https://developers.kashier.io) (sessions, webhooks, refunds, orders) |
+| Checkout, refund, status requests | From the official collections | From the official docs |
+| Webhook signature | HMAC-SHA512 field list from Paymob's HMAC page, which was unreachable when written: **to confirm on the sandbox** | Official algorithm and example string, pinned by tests |
+| Real sandbox run | Pending | Pending |
+
+Fawry is planned once a staging account is available: its notification signature is not confirmed in the official docs.
+
+## Tests
+
+```bash
+composer test     # Pest, with Laravel's HTTP client faked: no network
+composer format   # Pint
+```
+
+## License
+
+MIT
