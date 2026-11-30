@@ -80,7 +80,13 @@ final class KashierGateway implements Gateway
             'merchantRedirect' => $request->returnUrl,
             'serverWebhook' => $request->webhookUrl,
             'description' => $request->description,
-            'customer' => array_filter(['email' => $request->customer->email, 'reference' => $request->customer->phone]),
+            // Kashier requires customer.reference (found with the sandbox: the session is refused
+            // without it). It is your id for the customer; when the application gives no phone,
+            // the email, then the order reference stand in, so a session never lacks it.
+            'customer' => array_filter([
+                'email' => $request->customer->email,
+                'reference' => $request->customer->phone ?? $request->customer->email ?? $request->reference,
+            ]),
             'metaData' => $request->metadata ?: null,
         ], fn ($value) => $value !== null && $value !== []);
 
@@ -141,7 +147,7 @@ final class KashierGateway implements Gateway
             transactionId: $transactionId,
             money: isset($data['amount'], $data['currency']) ? Money::fromMajor($data['amount'], (string) $data['currency']) : null,
             occurredAt: CarbonImmutable::now(),
-            failureReason: ($data['status'] ?? null) === 'FAILURE' ? (string) ($data['transactionResponseMessage'] ?? $data['transactionResponseCode'] ?? 'declined') : null,
+            failureReason: ($data['status'] ?? null) === 'FAILURE' ? self::responseMessage($data) : null,
             raw: $body,
             // "event" is outside the signed data, and the failure message may be too
             unsigned: array_values(array_filter(['status', in_array('transactionResponseMessage', $signed, true) ? null : 'failureReason'])),
@@ -175,8 +181,11 @@ final class KashierGateway implements Gateway
         return new PaymentInfo(
             status: $status,
             reference: $reference,
-            gatewayReference: isset($order['kashierOrderId']) ? (string) $order['kashierOrderId'] : (isset($order['_id']) ? (string) $order['_id'] : null),
-            transactionId: isset($order['transactions'][0]['transactionId']) ? (string) $order['transactions'][0]['transactionId'] : null,
+            // The Kashier order id that refunds need, the same value webhooks call
+            // kashierOrderId. In this list it is "orderId" (seen in a real sandbox response);
+            // "_id" is only the database id of the record and refunds refuse it.
+            gatewayReference: self::firstString($order, ['orderId', 'kashierOrderId']),
+            transactionId: self::paymentTransactionId((array) ($order['transactions'] ?? [])),
             money: isset($order['order']['amount']) ? Money::fromMajor($order['order']['amount'], $currency) : null,
             refunded: $refunded > 0 ? Money::fromMajor($refunded, $currency) : null,
             raw: $order,
@@ -207,6 +216,73 @@ final class KashierGateway implements Gateway
             id: isset($response['response']['transactionId']) ? (string) $response['response']['transactionId'] : null,
             raw: $response,
         );
+    }
+
+    /**
+     * The first of these keys that holds a non-empty value, as a string.
+     *
+     * @param  array<string, mixed>  $data
+     * @param  list<string>  $keys
+     */
+    private static function firstString(array $data, array $keys): ?string
+    {
+        foreach ($keys as $key) {
+            if (is_scalar($data[$key] ?? null) && (string) $data[$key] !== '') {
+                return (string) $data[$key];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The id of the transaction that took the money.
+     *
+     * An order holds every step as its own transaction, in order. A real sandbox order read:
+     * 3dsecure_verify (TX-…301), pay (TX-…303), refund (TX-…304). The first one is only the
+     * card check, so the successful pay (or capture) is looked for. An order listed without
+     * operations falls back to its first transaction.
+     *
+     * @param  array<int, mixed>  $transactions
+     */
+    private static function paymentTransactionId(array $transactions): ?string
+    {
+        foreach ($transactions as $transaction) {
+            if (is_array($transaction)
+                && in_array($transaction['operation'] ?? null, ['pay', 'capture'], true)
+                && ($transaction['status'] ?? 'SUCCESS') === 'SUCCESS'
+                && isset($transaction['transactionId'])) {
+                return (string) $transaction['transactionId'];
+            }
+        }
+
+        $first = $transactions[0] ?? null;
+
+        return is_array($first) && isset($first['transactionId']) && ! isset($first['operation'])
+            ? (string) $first['transactionId']
+            : null;
+    }
+
+    /**
+     * Why the payment failed, as text.
+     *
+     * Kashier sends transactionResponseMessage as an object in two languages
+     * ({"ar": "...", "en": "..."}, seen in real sandbox callbacks), not as a string. Casting
+     * that array to a string would fail, so the English text is taken, then the Arabic,
+     * then the response code.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private static function responseMessage(array $data): string
+    {
+        $message = $data['transactionResponseMessage'] ?? null;
+        if (is_array($message)) {
+            $message = $message['en'] ?? $message['ar'] ?? null;
+        }
+
+        return is_scalar($message) && (string) $message !== ''
+            ? (string) $message
+            : (string) ($data['transactionResponseCode'] ?? 'declined');
     }
 
     /**

@@ -55,6 +55,18 @@ it('opens a payment session with the amount in major units and both keys', funct
         && $request['merchantRedirect'] === 'https://shop.example/paid');
 });
 
+it('always sends customer.reference, which Kashier requires', function (Customer $customer, string $expected) {
+    Http::fake(['test-api.kashier.io/*' => Http::response(['sessionUrl' => 'https://payments.kashier.io/session/ses_1'])]);
+
+    EgyptPayments::gateway('kashier')->createCheckout(new CheckoutRequest('payment-7', new Money(100), $customer));
+
+    Http::assertSent(fn (HttpRequest $request) => $request['customer']['reference'] === $expected);
+})->with([
+    'the phone first' => [new Customer('A', email: 'a@example.com', phone: '+201000000000'), '+201000000000'],
+    'then the email' => [new Customer('A', email: 'a@example.com'), 'a@example.com'],
+    'then the order reference' => [new Customer('A'), 'payment-7'],
+]);
+
 it('uses the live hosts in live mode', function () {
     config(['egypt-payments.gateways.kashier.mode' => 'live']);
     Http::fake(['api.kashier.io/*' => Http::response(['sessionUrl' => 'https://payments.kashier.io/session/ses_9'])]);
@@ -89,6 +101,21 @@ it('maps failures, refunds and events it does not use', function (string $event,
     'unknown event' => ['something_new', 'SUCCESS', PaymentStatus::Ignored],
 ]);
 
+it('reads the failure message Kashier sends in two languages', function (mixed $message, string $expected) {
+    $data = ['status' => 'FAILURE', 'transactionResponseCode' => '05', 'transactionResponseMessage' => $message];
+    $signed = ['merchantOrderId', 'kashierOrderId', 'transactionId', 'status', 'amount', 'currency'];
+
+    $parsed = EgyptPayments::gateway('kashier')->parseWebhook(kashierWebhook('pay', $data, signatureKeys: $signed));
+
+    expect($parsed->failureReason)->toBe($expected);
+})->with([
+    // The shape of a real sandbox callback
+    'an {ar, en} object' => [['ar' => 'مرفوضة', 'en' => 'Do not honour'], 'Do not honour'],
+    'Arabic only' => [['ar' => 'مرفوضة'], 'مرفوضة'],
+    'a plain string' => ['Declined', 'Declined'],
+    'empty: the code' => [null, '05'],
+]);
+
 it('rejects a webhook whose signature does not match', function () {
     $forged = kashierWebhook('pay', ['merchantOrderId' => 'p-1', 'status' => 'SUCCESS', 'amount' => 1], signature: str_repeat('0', 64));
 
@@ -96,14 +123,20 @@ it('rejects a webhook whose signature does not match', function () {
 });
 
 it('reads the order status, refunded total included', function () {
+    // The shape of a real sandbox order: "_id" is a record id, "orderId" the Kashier order id,
+    // and the card check comes before the payment in the transactions
     Http::fake(['test-api.kashier.io/v3/payment/orders*' => Http::response(['data' => [[
-        'status' => 'CAPTURED', 'kashierOrderId' => 'ko-77', 'order' => ['amount' => 150.5, 'currency' => 'EGP'],
-        'totalRefundedAmount' => 50, 'transactions' => [['transactionId' => 'TX-1']],
+        '_id' => 'record-1', 'orderId' => 'ko-77', 'status' => 'CAPTURED', 'order' => ['amount' => 150.5, 'currency' => 'EGP'],
+        'totalRefundedAmount' => 50, 'transactions' => [
+            ['operation' => '3dsecure_verify', 'transactionId' => 'TX-0', 'status' => 'SUCCESS'],
+            ['operation' => 'pay', 'transactionId' => 'TX-1', 'status' => 'SUCCESS'],
+            ['operation' => 'refund', 'transactionId' => 'TX-2', 'status' => 'SUCCESS'],
+        ],
     ]]])]);
 
     $info = EgyptPayments::gateway('kashier')->status('payment-1042');
 
-    expect($info)->status->toBe(PaymentStatus::Refunded)->gatewayReference->toBe('ko-77')
+    expect($info)->status->toBe(PaymentStatus::Refunded)->gatewayReference->toBe('ko-77')->transactionId->toBe('TX-1')
         ->and($info->money->amount)->toBe(15050)
         ->and($info->refunded->amount)->toBe(5000);
     Http::assertSent(fn (HttpRequest $request) => str_contains($request->url(), 'search=payment-1042'));
