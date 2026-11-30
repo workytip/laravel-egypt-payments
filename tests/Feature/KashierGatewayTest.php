@@ -16,9 +16,14 @@ use Workytip\EgyptPayments\Gateways\Kashier\KashierSignature;
 /**
  * A webhook as Kashier sends it, signed with the test Payment API key.
  */
-function kashierWebhook(string $event, array $data, ?string $signature = null): Request
+function kashierWebhook(string $event, array $data, ?string $signature = null, ?array $signatureKeys = null): Request
 {
-    $data = [...$data, 'signatureKeys' => array_keys($data)];
+    // Every field the gateway relies on, as Kashier sends them, unless the test overrides one
+    $data = [
+        'merchantOrderId' => 'p-1', 'kashierOrderId' => 'ko-1', 'transactionId' => 'TX-1',
+        'status' => 'SUCCESS', 'amount' => 1, 'currency' => 'EGP', ...$data,
+    ];
+    $data['signatureKeys'] = $signatureKeys ?? array_keys($data);
     $body = json_encode(['event' => $event, 'data' => $data]);
 
     return Request::create('/webhooks/kashier', 'POST', server: [
@@ -123,4 +128,36 @@ it('reports what Kashier answered when it refuses', function () {
     } catch (GatewayException $e) {
         expect($e->getMessage())->toBe('kashier: Invalid merchant')->and($e->status)->toBe(401)->and($e->response)->toBe(['message' => 'Invalid merchant']);
     }
+});
+
+it('refuses a genuinely signed webhook whose signed fields leave out the order reference', function () {
+    // An attacker with a real notification removes merchantOrderId from signatureKeys: the
+    // signature over the remaining fields is still valid, and merchantOrderId could then be
+    // changed to point at another order
+    $webhook = kashierWebhook('pay', ['merchantOrderId' => 'someone-elses-order'], signatureKeys: ['kashierOrderId', 'transactionId', 'status', 'amount', 'currency']);
+
+    expect(fn () => EgyptPayments::gateway('kashier')->parseWebhook($webhook))->toThrow(InvalidSignatureException::class);
+});
+
+it('refuses a webhook whose signed fields leave out the amount or the status', function (string $field) {
+    $keys = array_values(array_diff(['merchantOrderId', 'kashierOrderId', 'transactionId', 'status', 'amount', 'currency'], [$field]));
+
+    expect(fn () => EgyptPayments::gateway('kashier')->parseWebhook(kashierWebhook('pay', [], signatureKeys: $keys)))->toThrow(InvalidSignatureException::class);
+})->with(['amount', 'status', 'currency', 'transactionId', 'kashierOrderId']);
+
+it('says the event type is not signed', function () {
+    $event = EgyptPayments::gateway('kashier')->parseWebhook(kashierWebhook('pay', []));
+
+    expect($event->isSigned('status'))->toBeFalse()
+        ->and($event->isSigned('reference'))->toBeTrue()
+        ->and($event->isSigned('money'))->toBeTrue();
+});
+
+it('does not follow redirects, so the keys never reach another server', function () {
+    Http::fake(['test-api.kashier.io/*' => Http::response('', 302, ['Location' => 'https://evil.example/steal'])]);
+
+    expect(fn () => EgyptPayments::gateway('kashier')->createCheckout(new CheckoutRequest('p-1', new Money(100), new Customer('A'))))
+        ->toThrow(GatewayException::class);
+    Http::assertSentCount(1);
+    Http::assertNotSent(fn (HttpRequest $request) => str_contains($request->url(), 'evil.example'));
 });

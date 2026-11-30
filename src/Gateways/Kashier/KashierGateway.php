@@ -37,6 +37,9 @@ use Workytip\EgyptPayments\Exceptions\InvalidSignatureException;
  */
 final class KashierGateway implements Gateway
 {
+    /** Webhook fields this class relies on: refused unless all are in data.signatureKeys. */
+    public const SIGNED_FIELDS = ['merchantOrderId', 'kashierOrderId', 'transactionId', 'status', 'amount', 'currency'];
+
     public function __construct(
         private readonly string $merchantId,
         private readonly string $secretKey,
@@ -114,6 +117,17 @@ final class KashierGateway implements Gateway
             throw InvalidSignatureException::for('kashier');
         }
 
+        // The notification says itself which fields are signed (data.signatureKeys). A valid
+        // signature over a list that leaves out, say, merchantOrderId would let someone with
+        // a real notification point it at another order. So every field this method relies
+        // on must be in the list, or the notification is refused.
+        $signed = (array) ($data['signatureKeys'] ?? []);
+        foreach (self::SIGNED_FIELDS as $field) {
+            if (! in_array($field, $signed, true)) {
+                throw InvalidSignatureException::for('kashier');
+            }
+        }
+
         $event = strtolower((string) ($body['event'] ?? ''));
         $transactionId = isset($data['transactionId']) ? (string) $data['transactionId'] : null;
 
@@ -129,6 +143,8 @@ final class KashierGateway implements Gateway
             occurredAt: CarbonImmutable::now(),
             failureReason: ($data['status'] ?? null) === 'FAILURE' ? (string) ($data['transactionResponseMessage'] ?? $data['transactionResponseCode'] ?? 'declined') : null,
             raw: $body,
+            // "event" is outside the signed data, and the failure message may be too
+            unsigned: array_values(array_filter(['status', in_array('transactionResponseMessage', $signed, true) ? null : 'failureReason'])),
         );
     }
 
@@ -224,6 +240,10 @@ final class KashierGateway implements Gateway
             ->withHeaders(['Authorization' => $this->secretKey, 'api-key' => $this->apiKey])
             ->acceptJson()
             ->asJson()
+            // Never follow a redirect: it would carry the keys (the "api-key" header is not
+            // removed on a cross-host redirect the way Authorization is) to another server
+            ->withoutRedirecting()
+            ->connectTimeout(10)
             ->timeout($this->timeout);
     }
 
@@ -243,7 +263,7 @@ final class KashierGateway implements Gateway
         }
 
         $json = $response->json();
-        if ($response->failed()) {
+        if (! $response->successful()) {
             $message = is_array($json) ? (string) ($json['message'] ?? $json['error'] ?? 'request refused') : 'request refused';
             throw new GatewayException('kashier', $message, $response->status(), is_array($json) ? $json : null);
         }
