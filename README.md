@@ -16,6 +16,10 @@ return redirect($checkout->url);
 
 > **Status: pre-release.** Every gateway is covered by tests built from the official documentation. A version is tagged only after each gateway has also run against its real sandbox; until then, do not use it in production. See [Verification](#verification).
 
+## Used in production code
+
+The package was extracted from the payment layer of [Ticketat](https://github.com/workytip/Ticketat), an open-source event ticketing platform ([live](https://ticketat.elawady.site)), where it handles paid registrations. The decision is recorded in [ADR 0009](https://github.com/workytip/Ticketat/blob/main/docs/decisions/0009-payment-gateways-as-a-package.md).
+
 ## Why this package
 
 - **Signatures checked exactly as the gateways compute them.** Kashier's webhook signature depends on strict RFC 3986 encoding: the wrong PHP function passes on most payments and fails on card payments (masked card numbers contain `*`). Tests pin the official examples and those edge cases.
